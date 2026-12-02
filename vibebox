@@ -4,8 +4,11 @@ require "tmpdir"
 require "shellwords"
 require "fileutils"
 require "json"
+require "digest"
 
 CWD = File.expand_path(Dir.pwd)
+
+IS_MAC = RUBY_PLATFORM.include?("darwin")
 
 config_path = File.join(ENV["HOME"], ".vibebox.json")
 config = {}
@@ -165,14 +168,20 @@ PACKAGES = %w{
 IMAGE_TAG = "vibebox"
 SANDBOX_USERNAME = "vibe"
 
+BASE_IMAGE = IS_MAC ? "ubuntu:24.04" : "nvidia/cuda:13.1.0-devel-ubuntu24.04"
+
 DOCKERFILE = <<-EOS
+<<<<<<< Updated upstream
 FROM nvidia/cuda:13.3.1-devel-ubuntu26.04
+=======
+FROM #{BASE_IMAGE}
+>>>>>>> Stashed changes
 MAINTAINER Jan Bujak (j@exia.io)
 
 RUN DEBIAN_FRONTEND="noninteractive" apt-get update && DEBIAN_FRONTEND="noninteractive" apt-get install -y --no-install-recommends #{PACKAGES.join " "}
 RUN bash -c 'echo "en_US.UTF-8 UTF-8" >> /etc/locale.gen' && locale-gen en_US.UTF-8 && update-locale LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8
 ENV LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
-RUN sed -i -E "s/ ALL$/ NOPASSWD: ALL/g" /etc/sudoers && sed -i 's/root:\\*/root:$6$Fc5teNQbSppq8I57$A1f7wwDpDKyHzb.0OPW6fpASde7sFtdiAA.2AZakKR8\\/vQ8WiRySJBY2Ueyk0N0O2FqEkaGRFakwgSH.kodG2\\//' /etc/shadow && userdel ubuntu && groupadd -g #{gid} #{SANDBOX_USERNAME} && useradd --uid #{uid} -g #{SANDBOX_USERNAME} -Ms /bin/bash #{SANDBOX_USERNAME} && usermod -a -G sudo #{SANDBOX_USERNAME} && mkdir -p /home/vibe && chown #{SANDBOX_USERNAME}:#{SANDBOX_USERNAME} /home/vibe
+RUN sed -i -E "s/ ALL$/ NOPASSWD: ALL/g" /etc/sudoers && sed -i 's/root:\\*/root:$6$Fc5teNQbSppq8I57$A1f7wwDpDKyHzb.0OPW6fpASde7sFtdiAA.2AZakKR8\\/vQ8WiRySJBY2Ueyk0N0O2FqEkaGRFakwgSH.kodG2\\//' /etc/shadow && userdel ubuntu && groupadd --non-unique -g #{gid} #{SANDBOX_USERNAME} && useradd --uid #{uid} -g #{SANDBOX_USERNAME} -Ms /bin/bash #{SANDBOX_USERNAME} && usermod -a -G sudo #{SANDBOX_USERNAME} && mkdir -p /home/vibe && chown #{SANDBOX_USERNAME}:#{SANDBOX_USERNAME} /home/vibe && chmod 755 /home/ubuntu
 USER #{SANDBOX_USERNAME}
 WORKDIR /home/#{SANDBOX_USERNAME}
 COPY .entrypoint.rb /home/ubuntu/.entrypoint.rb
@@ -182,6 +191,12 @@ SETUP_SH = <<-EOS
 #!/usr/bin/ruby
 require "fileutils"
 require "shellwords"
+
+# The installers below drop binaries into ~/.local/bin and ~/.cargo/bin and
+# some of them (e.g. kimi) immediately invoke those tools by bare name. This
+# ruby process's PATH does not include them by default, so make it so before
+# running any installer.
+ENV["PATH"] = "\#{ENV["HOME"]}/.local/bin:\#{ENV["HOME"]}/.cargo/bin:\#{ENV["PATH"]}"
 
 [".bashrc", ".profile"].each do |filename|
     target = "/home/#{SANDBOX_USERNAME}/" + filename
@@ -203,6 +218,7 @@ end
 `sudo mount -t fusectl fusectl /sys/fs/fuse/connections 2>&1`
 `sudo umount /proc/driver/nvidia/params 2>&1`
 
+<<<<<<< Updated upstream
 cpu_mask = ENV["VIBEBOX_CPU_MASK"]
 ENV.delete "VIBEBOX_CPU_MASK"
 if cpu_mask != nil
@@ -210,6 +226,14 @@ if cpu_mask != nil
 else
     exec "/bin/bash"
 end
+=======
+# When driven as a dev container (see .devcontainer/), this script is run only
+# to provision the persistent $HOME; the container's own command keeps it alive
+# and VS Code opens the shell, so we must not exec an interactive bash here.
+exit 0 if ENV["VIBEBOX_SETUP_ONLY"] == "1"
+
+exec "/bin/bash"
+>>>>>>> Stashed changes
 EOS
 
 force_build = false
@@ -251,11 +275,9 @@ command += [
     "docker", "run",
     "--rm",
     "--hostname=localhost",
-    "--gpus=all",
     "--tmpfs=/tmp:exec",
     "--tmpfs=/var/tmp:exec",
     "--ipc=host",
-    "--net=host",
     "--tty",
     "--interactive",
     "--volume", "#{config["home"]}:/home/#{SANDBOX_USERNAME}",
@@ -265,6 +287,7 @@ command += [
     "--entrypoint", "/home/ubuntu/.entrypoint.rb"
 ]
 
+<<<<<<< Updated upstream
 unless yolo_mode
     command += [
         "-e", "VIBEBOX_CPU_MASK=#{get_mask_without_cores(4)}"
@@ -283,6 +306,13 @@ else
     command += [
         "--security-opt", "seccomp=#{seccomp_path}"
     ]
+=======
+# NVIDIA GPU passthrough and host networking are only available/functional on
+# Linux with the NVIDIA container runtime; both hard-fail or no-op on Docker
+# Desktop for macOS, so skip them there.
+unless IS_MAC
+    command += ["--gpus=all", "--net=host"]
+>>>>>>> Stashed changes
 end
 
 if File.exist? "/dev/kvm"
@@ -295,6 +325,7 @@ if File.exist? "/dev/kvm"
     end
 end
 
+<<<<<<< Updated upstream
 if File.exist? "/dev/fuse"
     # NOTE: also needs `--cap-add SYS_ADMIN`
     command += [
@@ -314,7 +345,108 @@ ARGV.each do |arg|
 
     last_arg = arg
     command << arg
+=======
+# ── Extra same-path mounts ────────────────────────────────────────────────
+#
+# Sources, in order:
+#   - `.vibebox-mounts` in the current folder: one `path` or `path:ro` per
+#     line, relative to the folder; lines starting with `#` are comments.
+#     The box can write this file, so it is used only after you approve its
+#     content; approvals are kept in ~/.vibebox.json, which the box cannot see.
+#   - the git data of a linked worktree, mounted read-only (see below);
+#   - `-v path`, `-v path:ro`, `--volume path` and `--volume=path` on the
+#     command line. Full Docker specs such as `-v /a:/b` pass through.
+#
+# Every mount is at the same path inside the box. A path that does not exist
+# is skipped, so Docker does not create an empty folder for it on the host.
+# A path mounted twice is mounted once; read-only wins.
+
+mount_order = []
+mount_ro = {}
+
+add_mount = lambda do |spec, base|
+    read_only = spec.end_with?(":ro")
+    spec = spec[0..-4] if read_only
+    begin
+        path = File.expand_path(spec, base)
+    rescue ArgumentError => error
+        STDERR.puts "vibebox: skipping mount '#{spec}': #{error.message}"
+        next false
+    end
+    unless File.exist?(path)
+        STDERR.puts "vibebox: skipping missing mount #{path}"
+        next false
+    end
+    if path == CWD
+        STDERR.puts "vibebox: #{path} is the current folder, already mounted"
+        next true
+    end
+    mount_order << path unless mount_ro.include?(path)
+    mount_ro[path] = mount_ro[path] || read_only
+    true
+>>>>>>> Stashed changes
 end
+
+mounts_file = File.join(CWD, ".vibebox-mounts")
+if File.exist?(mounts_file)
+    content = File.read(mounts_file)
+    lines = content.lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
+    digest = Digest::SHA256.hexdigest(content)
+    approved = (config["approved_mounts"] || {})[CWD] == digest
+    unless approved || lines.empty?
+        puts "#{mounts_file} asks to mount:"
+        lines.each { |line| puts "  #{line}" }
+        if ask_confirmation("Mount these folders?")
+            config["approved_mounts"] ||= {}
+            config["approved_mounts"][CWD] = digest
+            File.write(config_path, JSON.pretty_generate(config) + "\n")
+            approved = true
+        else
+            puts "Not mounting them."
+        end
+    end
+    lines.each { |line| add_mount.call(line, CWD) } if approved
+end
+
+# A linked git worktree keeps its git data in the main checkout. When the
+# current folder is the top of such a worktree, that data is mounted
+# read-only: git can read history, but nothing can be committed from the box.
+git_info = `git -C #{CWD.shellescape} rev-parse --path-format=absolute --show-toplevel --git-dir --git-common-dir 2>/dev/null`
+if $?.success?
+    toplevel, git_dir, git_common = git_info.lines.map(&:strip)
+    if toplevel == CWD && git_dir != git_common && File.directory?(git_common.to_s)
+        add_mount.call(git_common + ":ro", CWD)
+    end
+end
+
+passthrough = []
+pending_volume_flag = false
+ARGV.each do |arg|
+    if pending_volume_flag
+        pending_volume_flag = false
+        if arg.include?(":/")
+            passthrough += ["--volume", arg]
+        else
+            add_mount.call(arg, CWD)
+        end
+    elsif arg == "-v" || arg == "--volume"
+        pending_volume_flag = true
+    elsif arg =~ /\A(?:-v|--volume)=(.*)\z/m
+        if $1.include?(":/")
+            passthrough += ["--volume", $1]
+        else
+            add_mount.call($1, CWD)
+        end
+    else
+        passthrough << arg
+    end
+end
+passthrough << "-v" if pending_volume_flag
+
+mount_order.each do |path|
+    command += ["--volume", "#{path}:#{path}" + (mount_ro[path] ? ":ro" : "")]
+end
+command += passthrough
 
 command << IMAGE_TAG
 
